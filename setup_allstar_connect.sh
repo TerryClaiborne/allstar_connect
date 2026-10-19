@@ -14,6 +14,14 @@ CONTROL_HELPER="$APP_DIR/bin/allstar-connect-control.sh"
 SUDOERS_FILE="/etc/sudoers.d/allstar-connect-read"
 APACHE_CONF_NAME="allstar-connect"
 APACHE_CONF="/etc/apache2/conf-available/${APACHE_CONF_NAME}.conf"
+
+POLLING_CONF_NAMES=(
+  "alltune2-polling"
+  "dvswitch-cockpit-polling"
+  "allstar-view-polling"
+  "allstar-connect-polling"
+)
+
 LOG_DIR="/var/log/allstar-connect"
 ACTIVITY_LOG="$LOG_DIR/activity.log"
 LOGROTATE_FILE="/etc/logrotate.d/allstar-connect"
@@ -282,6 +290,8 @@ had_favorites=0
 had_dtmf_favorites=0
 apache_sites_backup=""
 apache_conf_backup=""
+apache_polling_backup_dir=""
+apache_restore_armed=0
 if [[ -f "$CONFIG_FILE" ]]; then
   cp -a "$CONFIG_FILE" "$preserve_dir/config.ini"
   had_config=1
@@ -328,9 +338,16 @@ installer_cleanup() {
   trap - EXIT
   if [[ "$status" -ne 0 ]]; then
     restore_preserved_local_files || true
+
+    if [[ "${apache_restore_armed:-0}" == "1" ]] \
+      && declare -F restore_apache >/dev/null 2>&1; then
+      restore_apache || true
+    fi
   fi
+
   [[ -n "$apache_sites_backup" ]] && rm -f "$apache_sites_backup"
   [[ -n "$apache_conf_backup" ]] && rm -f "$apache_conf_backup"
+  [[ -n "$apache_polling_backup_dir" ]] && rm -rf "$apache_polling_backup_dir"
   rm -rf "$preserve_dir"
   exit "$status"
 }
@@ -433,6 +450,19 @@ fi
 if [[ -L "/etc/apache2/conf-enabled/${APACHE_CONF_NAME}.conf" ]]; then
   was_apache_conf_enabled=1
 fi
+
+apache_polling_backup_dir="$(mktemp -d)"
+for polling_name in "${POLLING_CONF_NAMES[@]}"; do
+  polling_file="/etc/apache2/conf-available/${polling_name}.conf"
+  if [[ -f "$polling_file" ]]; then
+    cp -a "$polling_file" "$apache_polling_backup_dir/${polling_name}.conf"
+    : > "$apache_polling_backup_dir/${polling_name}.had_file"
+  fi
+  if [[ -L "/etc/apache2/conf-enabled/${polling_name}.conf" ]]; then
+    : > "$apache_polling_backup_dir/${polling_name}.was_enabled"
+  fi
+done
+
 tar -cpf "$apache_sites_backup" -C / etc/apache2/sites-available etc/apache2/sites-enabled
 
 restore_apache() {
@@ -447,13 +477,42 @@ restore_apache() {
   else
     a2disconf "$APACHE_CONF_NAME" >/dev/null 2>&1 || true
   fi
+
+  for polling_name in "${POLLING_CONF_NAMES[@]}"; do
+    polling_file="/etc/apache2/conf-available/${polling_name}.conf"
+
+    if [[ -f "$apache_polling_backup_dir/${polling_name}.had_file" ]]; then
+      install -o root -g root -m 0644 \
+        "$apache_polling_backup_dir/${polling_name}.conf" \
+        "$polling_file"
+    fi
+
+    if [[ -f "$apache_polling_backup_dir/${polling_name}.was_enabled" ]]; then
+      a2enconf "$polling_name" >/dev/null 2>&1 || true
+    else
+      a2disconf "$polling_name" >/dev/null 2>&1 || true
+    fi
+
+    if [[ ! -f "$apache_polling_backup_dir/${polling_name}.had_file" ]]; then
+      rm -f "$polling_file"
+    fi
+  done
+
+  apache_restore_armed=0
 }
 
 cleanup_apache_backups() {
+  apache_restore_armed=0
   rm -f "$apache_sites_backup" "$apache_conf_backup"
+  [[ -n "$apache_polling_backup_dir" ]] && rm -rf "$apache_polling_backup_dir"
   apache_sites_backup=""
   apache_conf_backup=""
+  apache_polling_backup_dir=""
 }
+
+# From this point until successful Apache cleanup, any installer failure
+# restores the Apache state captured above.
+apache_restore_armed=1
 
 apache_tmp="$(mktemp)"
 cat > "$apache_tmp" <<APACHE
@@ -480,12 +539,168 @@ install -o root -g root -m 0644 "$apache_tmp" "$APACHE_CONF"
 rm -f "$apache_tmp"
 a2enconf "$APACHE_CONF_NAME" >/dev/null
 
+polling_tmp="$(mktemp)"
+cat > "$polling_tmp" <<'APACHE'
+# AllTune2 polling marker for Apache access-log suppression.
+# Requests are still served normally; this only marks high-frequency polling requests.
+SetEnvIf Request_URI "^/alltune2/(api/status\.php|public/alltune2_ribbon_bar\.php)$" dontlog_app_polling=1
+APACHE
+install -o root -g root -m 0644 \
+  "$polling_tmp" \
+  /etc/apache2/conf-available/alltune2-polling.conf
+rm -f "$polling_tmp"
+a2enconf alltune2-polling >/dev/null
+
+polling_tmp="$(mktemp)"
+cat > "$polling_tmp" <<'APACHE'
+# Managed by setup_dvswitch_cockpit.sh
+# Marks only DVSwitch Cockpit high-frequency polling requests for access-log suppression.
+SetEnvIf Request_URI "^/dvswitch_cockpit/api/runtime_status\.php$" dontlog_app_polling=1
+SetEnvIfExpr "%{REQUEST_URI} == '/dvswitch_cockpit/index.php' && %{QUERY_STRING} =~ m#(^|&)dvc_ribbon_ajax=1(&|$)#" dontlog_app_polling=1
+APACHE
+install -o root -g root -m 0644 \
+  "$polling_tmp" \
+  /etc/apache2/conf-available/dvswitch-cockpit-polling.conf
+rm -f "$polling_tmp"
+a2enconf dvswitch-cockpit-polling >/dev/null
+
+polling_tmp="$(mktemp)"
+cat > "$polling_tmp" <<'APACHE'
+# Managed by setup_allstar_view.sh
+# Marks successful AllStar View high-frequency polling responses for access-log suppression.
+SetEnvIf Request_URI "^/allstar_view/api/(local|downstream|echolink|favorites_activity)\.php$" dontlog_app_polling_200=1
+APACHE
+install -o root -g root -m 0644 \
+  "$polling_tmp" \
+  /etc/apache2/conf-available/allstar-view-polling.conf
+rm -f "$polling_tmp"
+a2enconf allstar-view-polling >/dev/null
+
+polling_tmp="$(mktemp)"
+cat > "$polling_tmp" <<'APACHE'
+# Managed by setup_allstar_connect.sh
+# Marks successful AllStar Connect high-frequency polling responses for access-log suppression.
+SetEnvIf Request_URI "^/allstar_connect/api/(local|downstream|echolink|favorites_activity)\.php$" dontlog_app_polling_200=1
+APACHE
+install -o root -g root -m 0644 \
+  "$polling_tmp" \
+  /etc/apache2/conf-available/allstar-connect-polling.conf
+rm -f "$polling_tmp"
+a2enconf allstar-connect-polling >/dev/null
+
 # Suppress only successful high-frequency polling requests from access.log.
 # Errors and all non-polling requests remain logged.
 if ! php <<'PHP'
 <?php
-$condition = '(%{REQUEST_STATUS} == 200) && (%{REQUEST_URI} =~ m#^/allstar_connect/api/(local|downstream|echolink|favorites_activity)\.php$#)';
-$legacyAllTune = '%{REQUEST_URI} =~ m#^/alltune2/(api/status\.php|public/alltune2_ribbon_bar\.php)#';
+$genericExpr = "!(reqenv('dontlog_app_polling') == '1' || (reqenv('dontlog_app_polling_200') == '1' && %{REQUEST_STATUS} == 200))";
+
+$legacyAllTuneCondition =
+    '%{REQUEST_URI} =~ m#^/alltune2/(api/status\.php|public/alltune2_ribbon_bar\.php)#';
+
+$oldAllTuneExpr =
+    '!(' . $legacyAllTuneCondition . ')';
+
+$oldAllTuneCockpitExpr =
+    '!((%{REQUEST_URI} =~ m#^/alltune2/(api/status\.php|public/alltune2_ribbon_bar\.php)#)' .
+    ' || (%{REQUEST_URI} =~ m#^/dvswitch_cockpit/api/runtime_status\.php#)' .
+    ' || ((%{REQUEST_URI} =~ m#^/dvswitch_cockpit/index\.php#)' .
+    ' && (%{QUERY_STRING} =~ m#(^|&)dvc_ribbon_ajax=1(&|$)#)))';
+
+$legacyViewCondition =
+    '(%{REQUEST_STATUS} == 200) && (%{REQUEST_URI} =~ m#^/allstar_view/api/(local|downstream|echolink)\.php$#)';
+
+$currentViewCondition =
+    '(%{REQUEST_STATUS} == 200) && (%{REQUEST_URI} =~ m#^/allstar_view/api/(local|downstream|echolink|favorites_activity)\.php$#)';
+
+$legacyConnectCondition =
+    '(%{REQUEST_STATUS} == 200) && (%{REQUEST_URI} =~ m#^/allstar_connect/api/(local|downstream|echolink)\.php$#)';
+
+$currentConnectCondition =
+    '(%{REQUEST_STATUS} == 200) && (%{REQUEST_URI} =~ m#^/allstar_connect/api/(local|downstream|echolink|favorites_activity)\.php$#)';
+
+$wrapPollingCondition = static function (string $base, string $condition): string {
+    return '((' . $base . ') && !((' . $condition . ')))';
+};
+
+$onlyCondition = static function (string $condition): string {
+    return '!((' . $condition . '))';
+};
+
+$viewAllTune = static function (string $condition) use ($legacyAllTuneCondition): string {
+    return '!((' . $condition . ') || (' . $legacyAllTuneCondition . '))';
+};
+
+/*
+ * Exact legacy forms produced by the released installers.
+ * All four application polling markers have been installed and enabled before
+ * this migration runs, so every recognized legacy form can safely collapse to
+ * the shared generic hook.
+ */
+$viewForms = [
+    $onlyCondition($legacyViewCondition),
+    $onlyCondition($currentViewCondition),
+
+    $viewAllTune($legacyViewCondition),
+    $viewAllTune($currentViewCondition),
+
+    $wrapPollingCondition($oldAllTuneExpr, $legacyViewCondition),
+    $wrapPollingCondition($oldAllTuneExpr, $currentViewCondition),
+
+    $wrapPollingCondition($oldAllTuneCockpitExpr, $legacyViewCondition),
+    $wrapPollingCondition($oldAllTuneCockpitExpr, $currentViewCondition),
+];
+
+$recognizedExprs = [
+    $genericExpr,
+    $oldAllTuneExpr,
+    $oldAllTuneCockpitExpr,
+
+    $onlyCondition($legacyConnectCondition),
+    $onlyCondition($currentConnectCondition),
+
+    ...$viewForms,
+];
+
+/*
+ * AllStar Connect historically wrapped an existing supported expression with
+ * its own successful-polling condition. Recognize both the original
+ * three-endpoint form and the later favorites_activity form.
+ */
+$preConnectForms = [
+    $genericExpr,
+    $oldAllTuneExpr,
+    $oldAllTuneCockpitExpr,
+    ...$viewForms,
+];
+
+foreach ($preConnectForms as $baseExpr) {
+    $recognizedExprs[] =
+        $wrapPollingCondition($baseExpr, $legacyConnectCondition);
+
+    $recognizedExprs[] =
+        $wrapPollingCondition($baseExpr, $currentConnectCondition);
+}
+
+/*
+ * A released View installer could also wrap an existing AllTune/Cockpit +
+ * Connect expression when setup order was reversed. Recognize those exact
+ * bounded combinations as well.
+ */
+foreach ([$oldAllTuneExpr, $oldAllTuneCockpitExpr] as $baseExpr) {
+    foreach ([$legacyConnectCondition, $currentConnectCondition] as $connectCondition) {
+        $connectWrapped =
+            $wrapPollingCondition($baseExpr, $connectCondition);
+
+        $recognizedExprs[] =
+            $wrapPollingCondition($connectWrapped, $legacyViewCondition);
+
+        $recognizedExprs[] =
+            $wrapPollingCondition($connectWrapped, $currentViewCondition);
+    }
+}
+
+$recognizedExprs = array_values(array_unique($recognizedExprs));
+
 $paths = glob('/etc/apache2/sites-enabled/*.conf') ?: [];
 $seen = [];
 $handled = false;
@@ -494,48 +709,97 @@ $skippedPaths = [];
 
 foreach ($paths as $path) {
     $real = realpath($path);
-    if ($real === false || isset($seen[$real])) continue;
+
+    if ($real === false || isset($seen[$real])) {
+        continue;
+    }
+
     $seen[$real] = true;
     $lines = file($real);
-    if ($lines === false) throw new RuntimeException("Unable to read $real");
+
+    if ($lines === false) {
+        throw new RuntimeException("Unable to read $real");
+    }
+
     $changed = false;
 
     foreach ($lines as &$line) {
         $eol = str_ends_with($line, "\n") ? "\n" : '';
         $text = rtrim($line, "\r\n");
-        if (!str_contains($text, 'CustomLog') || !str_contains($text, '${APACHE_LOG_DIR}/access.log')) continue;
 
-        $normalized = str_replace('\\', '', $text);
-        $hasAllStarPollingFilter = str_contains($normalized, '/allstar_connect/api/')
-            || str_contains($normalized, '(allstar_view|allstar_connect)/api/');
+        if (
+            !str_contains($text, 'CustomLog') ||
+            !str_contains($text, '${APACHE_LOG_DIR}/access.log')
+        ) {
+            continue;
+        }
 
-        if ($hasAllStarPollingFilter) {
-            $upgraded = str_replace(
-                '(local|downstream|echolink)\.php$#',
-                '(local|downstream|echolink|favorites_activity)\.php$#',
-                $text
-            );
-            if ($upgraded !== $text) {
-                $line = $upgraded . $eol;
-                $changed = true;
-            }
+        /*
+         * Stock ASL3 Apache line.
+         */
+        if (
+            preg_match(
+                '/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s*$/',
+                $text,
+                $m
+            )
+        ) {
+            $line = $m[1] . ' "expr=' . $genericExpr . '"' . $eol;
+            $changed = true;
             $handled = true;
             continue;
         }
 
-        if (preg_match('/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s*$/', $text, $m)) {
-            $line = $m[1] . ' "expr=!((' . $condition . '))"' . $eol;
-        } elseif (preg_match('/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s+env=!dontlog_alltune2_polling\s*$/', $text, $m)) {
-            $line = $m[1] . ' "expr=((!(' . $legacyAllTune . ')) && !((' . $condition . ')))"' . $eol;
-        } elseif (preg_match('/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s+"expr=(.*)"\s*$/', $text, $m)) {
-            $line = $m[1] . ' "expr=((' . $m[2] . ') && !((' . $condition . ')))"' . $eol;
-        } else {
+        /*
+         * Original AllTune2 environment-variable form.
+         */
+        if (
+            preg_match(
+                '/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s+env=!dontlog_alltune2_polling\s*$/',
+                $text,
+                $m
+            )
+        ) {
+            $line = $m[1] . ' "expr=' . $genericExpr . '"' . $eol;
+            $changed = true;
+            $handled = true;
+            continue;
+        }
+
+        /*
+         * Expression forms are migrated only when they exactly match a known
+         * expression produced by the released installers.
+         */
+        if (
+            !preg_match(
+                '/^(\s*CustomLog\s+\$\{APACHE_LOG_DIR\}\/access\.log\s+combined)\s+"expr=(.*)"\s*$/',
+                $text,
+                $m
+            )
+        ) {
             $skippedPaths[$real] = true;
             continue;
         }
 
-        $changed = true;
-        $handled = true;
+        $base = $m[1];
+        $expr = $m[2];
+
+        if ($expr === $genericExpr) {
+            $handled = true;
+            continue;
+        }
+
+        if (in_array($expr, $recognizedExprs, true)) {
+            $line = $base . ' "expr=' . $genericExpr . '"' . $eol;
+            $changed = true;
+            $handled = true;
+            continue;
+        }
+
+        /*
+         * Unknown/customized expressions are intentionally preserved.
+         */
+        $skippedPaths[$real] = true;
     }
     unset($line);
 
@@ -543,18 +807,30 @@ foreach ($paths as $path) {
         if (file_put_contents($real, implode('', $lines), LOCK_EX) === false) {
             throw new RuntimeException("Unable to update $real");
         }
+
         $changedPaths[] = $real;
     }
 }
 
 foreach (array_keys($skippedPaths) as $path) {
-    fwrite(STDERR, "[WARN] Unsupported Apache access.log line left unchanged in $path.\n");
+    fwrite(
+        STDERR,
+        "[WARN] Unsupported Apache access.log line left unchanged in $path.\n"
+    );
 }
+
 if (!$handled) {
-    fwrite(STDERR, "[WARN] No supported enabled Apache access.log line was found; polling log filtering was not installed.\n");
+    fwrite(
+        STDERR,
+        "[WARN] No supported enabled Apache access.log line was found; polling log filtering was not installed.\n"
+    );
 }
+
 foreach ($changedPaths as $path) {
-    fwrite(STDOUT, "[OK] Filtered polling access log in: $path\n");
+    fwrite(
+        STDOUT,
+        "[OK] Migrated polling access-log filtering in: $path\n"
+    );
 }
 PHP
 then
