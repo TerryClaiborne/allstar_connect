@@ -122,6 +122,15 @@ sudo git pull origin main
 sudo ./setup_allstar_connect.sh
 ```
 
+## Apache Logging After ASL3 Updates
+
+ASL3 appliance updates may replace Apache site configurations and remove shared access-log polling filters. After updating the ASL3 appliance, rerun the AllStar Connect installer to restore shared filtering while preserving normal request logging:
+
+```bash
+cd /var/www/html/allstar_connect
+sudo ./setup_allstar_connect.sh
+```
+
 ## Optional web login
 
 AllStar Connect uses one optional administrator account for control access. A fresh installation starts with web login disabled, so protect the dashboard with HTTPS, a trusted VPN, or an administrator password before exposing it outside a trusted network.
